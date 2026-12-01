@@ -7,14 +7,14 @@ requires-python = "==3.13.*"
 dependencies = [
     "Jinja2>=3.1.6",
     "PyGithub>=2.6.1",
-    "litellm>=1.108.1",
-    "pyyaml>=6.0.2",
+    "litellm>=1.111.0",
+    "pyyaml>=6.0.4",
 ]
 
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
-    "diff-cover>=11.0.0",
+    "diff-cover>=11.0.5",
     "pytest-cov>=7.1.0",
     "pytest-sugar>=1.1.1"
 ]

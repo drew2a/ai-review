@@ -8,7 +8,7 @@ dependencies = [
     "Jinja2>=3.1.6",
     "PyGithub>=2.6.1",
     "litellm>=1.108.1",
-    "pyyaml>=6.0.2",
+    "pyyaml>=6.0.4",
 ]
 
 [dependency-groups]

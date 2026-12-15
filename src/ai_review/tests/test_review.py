@@ -4,13 +4,15 @@ import os
 import runpy
 from pathlib import Path
 from unittest import mock
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
+import pytest
 from github import GithubException
 from jinja2 import Environment
 
 from ai_review.review import (
     RESPONSE_SCHEMA,
+    ReviewNotPostedError,
     build_inline_comments,
     collect_commentable_lines,
     collect_pr_comments,
@@ -741,16 +743,65 @@ def test_publish_review_resolution_ignored_when_disabled():
     assert mock_pr.create_review.call_args[1]['body'] == ''
 
 
-def test_publish_review_github_error(capsys):
-    """A rejected review is reported instead of failing the whole action."""
-    content = json.dumps({"summary": "Human summary",
-                          "comments": [{"file": "foo.py", "line": 10, "message": "bug: overflow"}]})
+_INLINE_COMMENT = {"file": "foo.py", "line": 10, "message": "bug: overflow"}
+_POSTED_INLINE_COMMENT = {'path': 'foo.py', 'line': 10, 'side': 'RIGHT', 'body': 'bug: overflow'}
+_ACTIONS_MAY_NOT_APPROVE = GithubException(
+    422, {'message': 'Unprocessable Entity',
+          'errors': ['GitHub Actions is not permitted to approve pull requests.']}, None)
+
+
+def test_publish_review_refused_comment_review_fails():
+    """A review GitHub refuses fails the action: a green job must mean a review was posted."""
+    content = json.dumps({"summary": "Human summary", "comments": [_INLINE_COMMENT]})
     _, mock_pr = _make_github_mock()
     mock_pr.create_review.side_effect = GithubException(422, {'message': 'Unprocessable'}, None)
 
-    _publish(content, mock_pr=mock_pr)
+    with pytest.raises(ReviewNotPostedError):
+        _publish(content, mock_pr=mock_pr)
 
-    assert 'Error submitting the PR review' in capsys.readouterr().out
+
+@pytest.mark.parametrize('resolution', ['APPROVE', 'REQUEST_CHANGES'])
+def test_publish_review_refused_verdict_is_posted_as_comment(resolution, capsys):
+    """When GitHub refuses the verdict, the text and inline comments still reach the pull request."""
+    content = json.dumps({"summary": "Human summary", "comments": [_INLINE_COMMENT],
+                          "review": {"resolution": resolution, "review_message": "Verdict text"}})
+    _, mock_pr = _make_github_mock()
+    mock_pr.create_review.side_effect = [_ACTIONS_MAY_NOT_APPROVE, None]
+
+    _publish(content, add_review_resolution=True, mock_pr=mock_pr)
+
+    assert mock_pr.create_review.call_args_list == [
+        call(body='Verdict text', event=resolution, comments=[_POSTED_INLINE_COMMENT]),
+        call(body='Verdict text', event='COMMENT', comments=[_POSTED_INLINE_COMMENT]),
+    ]
+    out = capsys.readouterr().out
+    assert f'GitHub refused the {resolution} review' in out
+    assert 'not permitted to approve' in out
+
+
+def test_publish_review_fails_when_comment_fallback_is_refused_too():
+    content = json.dumps({"summary": "Human summary", "comments": [_INLINE_COMMENT],
+                          "review": {"resolution": "APPROVE", "review_message": "LGTM"}})
+    _, mock_pr = _make_github_mock()
+    mock_pr.create_review.side_effect = _ACTIONS_MAY_NOT_APPROVE
+
+    with pytest.raises(ReviewNotPostedError):
+        _publish(content, add_review_resolution=True, mock_pr=mock_pr)
+
+    assert mock_pr.create_review.call_count == 2
+
+
+def test_publish_review_refused_bodyless_approve_fails():
+    """A bare approval has nothing to post as a comment, so its refusal fails the action."""
+    content = json.dumps({"summary": "Human summary", "comments": [],
+                          "review": {"resolution": "APPROVE", "review_message": ""}})
+    _, mock_pr = _make_github_mock()
+    mock_pr.create_review.side_effect = _ACTIONS_MAY_NOT_APPROVE
+
+    with pytest.raises(ReviewNotPostedError):
+        _publish(content, add_review_resolution=True, mock_pr=mock_pr)
+
+    mock_pr.create_review.assert_called_once()
 
 
 def test_main_block():
@@ -792,6 +843,45 @@ def test_main_block():
     context = render.call_args[1]
     assert 'Please rename this' in context['PR_COMMENTS']
     assert 'This can overflow' in context['REVIEW_COMMENTS']
+
+
+def test_main_block_exits_with_failure_when_review_is_refused(capsys):
+    """The step fails, and says why, when GitHub posts no review at all."""
+    mock_github_instance = Mock()
+    mock_pr = Mock()
+    mock_pr.title = 'Test PR'
+    mock_pr.body = 'Test body'
+    mock_pr.user = Mock(login='testuser')
+    mock_file = Mock()
+    mock_file.patch = '@@ -1,2 +1,2 @@\n context\n+added'
+    mock_file.filename = 'test.py'
+    mock_pr.get_files.return_value = [mock_file]
+    mock_pr.get_issue_comments.return_value = []
+    mock_pr.get_review_comments.return_value = []
+    mock_pr.create_review.side_effect = GithubException(422, {'message': 'Unprocessable'}, None)
+    mock_github_instance.get_repo.return_value.get_pull.return_value = mock_pr
+
+    review = json.dumps({"summary": "Summary",
+                         "comments": [{"file": "test.py", "line": 2, "message": "bug"}]})
+    mock_response = Mock()
+    mock_response.choices = [Mock(message=Mock(content=review))]
+
+    with patch('sys.argv', ['review.py', 'gh_token', 'false', 'false', 'false', '']), \
+         patch.dict(os.environ, {
+             'GITHUB_REF': 'refs/pull/1/merge',
+             'GITHUB_EVENT_PATH': '',
+             'GITHUB_REPOSITORY': 'owner/repo',
+             'LLM_MODEL': 'gpt-4o',
+         }), \
+         patch('github.Github', return_value=mock_github_instance), \
+         patch('litellm.completion', return_value=mock_response), \
+         patch('pathlib.Path.read_text', return_value='system prompt'), \
+         patch.object(Environment, 'get_template', return_value=Mock(render=Mock(return_value='p'))), \
+         pytest.raises(SystemExit) as exit_info:
+        runpy.run_module('ai_review.review', run_name='__main__')
+
+    assert exit_info.value.code == 1
+    assert '::error::' in capsys.readouterr().out
 
 
 def _write_event(tmp_path, payload):

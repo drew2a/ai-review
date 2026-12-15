@@ -2,6 +2,7 @@ import argparse
 import json
 import os
 import re
+import sys
 from pathlib import Path
 
 import litellm
@@ -390,10 +391,35 @@ def publish_review(review_content, github_token, debug, llm_model, add_review_re
     # An empty APPROVE review is still submitted: unlike the other events, GitHub accepts it
     # without a body, and dropping it would lose the resolution.
     if inline_comments or body or event == 'APPROVE':
-        try:
-            pr.create_review(body=body, event=event, comments=inline_comments)
-        except GithubException as e:
-            print("Error submitting the PR review:", e)
+        submit_review(pr, body, event, inline_comments)
+
+
+class ReviewNotPostedError(Exception):
+    """GitHub refused the review, so the pull request received none of it."""
+
+
+def submit_review(pr, body, event, comments):
+    """
+    Submits the review. GitHub refuses an APPROVE or REQUEST_CHANGES review in some setups, most
+    often because the repository does not let GitHub Actions approve pull requests. The verdict
+    is then dropped and the same text and inline comments are posted as a COMMENT review, so the
+    review itself is not lost. Raises ReviewNotPostedError when nothing could be posted.
+    """
+    try:
+        pr.create_review(body=body, event=event, comments=comments)
+        return
+    except GithubException as e:
+        if event == 'COMMENT' or not (body or comments):
+            raise ReviewNotPostedError(f"GitHub refused the {event} review: {e}") from e
+        print(f"GitHub refused the {event} review: {e}\n"
+              "Posting the same review as COMMENT instead, without the verdict. For an approval "
+              "made with the workflow's GITHUB_TOKEN, turn on 'Allow GitHub Actions to create "
+              "and approve pull requests' in the repository settings.")
+
+    try:
+        pr.create_review(body=body, event='COMMENT', comments=comments)
+    except GithubException as e:
+        raise ReviewNotPostedError(f"GitHub refused the review, even as COMMENT: {e}") from e
 
 
 def help_llm(diff_file: File):
@@ -481,4 +507,8 @@ if __name__ == "__main__":
                                     pr_comments=pr_comments, review_comments=review_comments)
 
     llm_model = os.environ.get('LLM_MODEL')
-    publish_review(review_content, args.github_token, debug, llm_model, add_review_resolution)
+    try:
+        publish_review(review_content, args.github_token, debug, llm_model, add_review_resolution)
+    except ReviewNotPostedError as e:
+        print(f"::error::{e}")
+        sys.exit(1)

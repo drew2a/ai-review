@@ -65,6 +65,8 @@ So, based on this **(highly unscientific) scale**:
 | `add_joke`              | Add a joke to the review comment                          | false    | `true`               |
 | `author_customization`  | YAML configuration for customizing reviews based on PR author | false | -                    |
 
+With `add_review_resolution: true`, the review approves or requests changes. A workflow that uses its own `GITHUB_TOKEN` can approve only when the repository setting *Allow GitHub Actions to create and approve pull requests* (Settings → Actions → General) is on; it is off by default. When GitHub refuses the verdict, the action drops it, posts the same review as a comment and says so in the log. If GitHub refuses the review altogether, the step fails.
+
 ## Environment Variables
 
 The action relies on environment variables for LLM configuration, handled by [litellm](https://docs.litellm.ai/docs/).
